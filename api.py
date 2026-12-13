@@ -6,179 +6,161 @@ from flask import Flask, request, jsonify, Response, redirect
 
 app = Flask(__name__)
 
-# Giriş məlumatları
-XTREAM_USER = os.getenv("XTREAM_USER", "istifadeci")
-XTREAM_PASS = os.getenv("XTREAM_PASS", "sifre123")
+# Öz ümumi M3U linkinizi bura yazın (və ya Vercel-də M3U_URL əlavə edin)
+DEFAULT_M3U_URL = "https://example.com/playlist.m3u"
+CACHE_TTL = 600
 
-# Ümumi M3U pleylist linki (öz linkinizi yazın və ya env dəyişəninə verin)
-M3U_URL = os.getenv("M3U_URL", "https://example.com/playlist.m3u")
-
-# Linki neçə saniyədən bir yeniləsin (məsələn, 600 san = 10 dəqiqə)
-CACHE_TTL = int(os.getenv("CACHE_TTL", "600"))
-
-# True: /live/... linki vasitəsilə 302 yönləndirmə; False: birbaşa orijinal link
-PROXY_REDIRECT = True
-
-_cache = {
-    "updated_at": 0.0,
-    "channels": [],
-    "categories": [],
-}
+_cache = {"ts": 0.0, "channels": [], "categories": []}
 
 
-def parse_m3u_text(content: str):
+def get_m3u_url() -> str:
+    return (os.getenv("M3U_URL") or DEFAULT_M3U_URL).strip()
+
+
+def parse_m3u(text: str):
     channels = []
     categories = {}
-    lines = [line.strip() for line in content.splitlines() if line.strip()]
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
 
-    current_info = None
-    stream_id = 1
+    info = None
+    sid = 1
 
-    for line in lines:
-        if line.startswith("#EXTINF:"):
-            name_match = re.search(r",\s*(.+)$", line)
-            name = name_match.group(1).strip() if name_match else f"Kanal {stream_id}"
+    for ln in lines:
+        if ln.startswith("#EXTINF:"):
+            m_name = re.search(r",\s*(.+)$", ln)
+            name = m_name.group(1).strip() if m_name else f"Kanal {sid}"
 
-            group_match = re.search(r'group-title="([^"]*)"', line)
-            category_name = (
-                group_match.group(1).strip()
-                if group_match and group_match.group(1).strip()
-                else "Ümumi"
+            m_grp = re.search(r'group-title="([^"]*)"', ln)
+            cat = (
+                m_grp.group(1).strip()
+                if m_grp and m_grp.group(1).strip()
+                else "Kanallar"
             )
 
-            logo_match = re.search(r'tvg-logo="([^"]*)"', line)
-            logo = logo_match.group(1).strip() if logo_match else ""
+            m_logo = re.search(r'tvg-logo="([^"]*)"', ln)
+            logo = m_logo.group(1).strip() if m_logo else ""
 
-            if category_name not in categories:
-                categories[category_name] = str(len(categories) + 1)
+            if cat not in categories:
+                categories[cat] = str(len(categories) + 1)
 
-            current_info = {
+            info = {
                 "name": name,
-                "category_name": category_name,
-                "category_id": categories[category_name],
+                "category_name": cat,
+                "category_id": categories[cat],
                 "stream_icon": logo,
             }
-
-        elif not line.startswith("#") and current_info is not None:
+        elif not ln.startswith("#") and info is not None:
             channels.append({
-                "num": stream_id,
-                "name": current_info["name"],
+                "num": sid,
+                "name": info["name"],
                 "stream_type": "live",
-                "stream_id": stream_id,
-                "stream_icon": current_info["stream_icon"],
+                "stream_id": sid,
+                "stream_icon": info["stream_icon"],
                 "epg_channel_id": None,
                 "added": "1700000000",
-                "category_id": current_info["category_id"],
-                "category_name": current_info["category_name"],
+                "category_id": info["category_id"],
+                "category_name": info["category_name"],
                 "tv_archive": 0,
-                "direct_source": line,
+                "direct_source": ln,
                 "tv_archive_duration": 0,
-                "url": line,
+                "url": ln,
             })
-            stream_id += 1
-            current_info = None
+            sid += 1
+            info = None
 
-    category_list = [
+    cat_list = [
         {"category_id": cid, "category_name": cname, "parent_id": 0}
         for cname, cid in categories.items()
     ]
-    return channels, category_list
+    return channels, cat_list
 
 
-def get_playlist_data(force_refresh: bool = False):
+def load_data():
     now = time.time()
-    if (
-        not force_refresh
-        and _cache["channels"]
-        and (now - _cache["updated_at"]) < CACHE_TTL
-    ):
+    if _cache["channels"] and (now - _cache["ts"]) < CACHE_TTL:
+        return _cache["channels"], _cache["categories"]
+
+    url = get_m3u_url()
+    if not url or url == "https://example.com/playlist.m3u":
         return _cache["channels"], _cache["categories"]
 
     try:
-        resp = requests.get(M3U_URL, timeout=15)
-        resp.raise_for_status()
-        channels, categories = parse_m3u_text(resp.text)
-        if channels:
-            _cache["channels"] = channels
-            _cache["categories"] = categories
-            _cache["updated_at"] = now
-        return _cache["channels"], _cache["categories"]
+        r = requests.get(url, timeout=12, headers={"User-Agent": "Mozilla/5.0"})
+        r.raise_for_status()
+        ch, cat = parse_m3u(r.text)
+        if ch:
+            _cache["channels"] = ch
+            _cache["categories"] = cat
+            _cache["ts"] = now
     except Exception:
-        # Link müvəqqəti cavab verməsə, köhnə cache varsa onu qaytarır
-        return _cache["channels"], _cache["categories"]
+        pass
+
+    return _cache["channels"], _cache["categories"]
 
 
-def is_authorized(username: str, password: str) -> bool:
-    return username == XTREAM_USER and password == XTREAM_PASS
-
-
-def get_base_url() -> str:
-    proto = request.headers.get("X-Forwarded-Proto", request.scheme)
+def base_url() -> str:
+    proto = request.headers.get("X-Forwarded-Proto", "https")
     host = request.headers.get("X-Forwarded-Host", request.host)
     return f"{proto}://{host}"
 
 
 @app.route("/")
-def index():
+def home():
+    ch, cat = load_data()
     return jsonify({
         "status": "ok",
-        "source": "general_m3u_url",
-        "endpoints": ["/player_api.php", "/get.php", "/live/<user>/<pass>/<stream_id>.ts"],
+        "channels_count": len(ch),
+        "categories_count": len(cat),
     })
 
 
 @app.route("/player_api.php", methods=["GET", "POST"])
 def player_api():
-    username = request.values.get("username", "")
-    password = request.values.get("password", "")
+    u = request.values.get("username") or "user"
+    p = request.values.get("password") or "pass"
     action = request.values.get("action", "")
-    category_id = request.values.get("category_id", "")
+    cat_id = request.values.get("category_id", "")
 
-    if not is_authorized(username, password):
-        return jsonify({"user_info": {"auth": 0, "status": "Invalid"}}), 401
-
-    channels, categories = get_playlist_data()
-    base_url = get_base_url()
-
-    user_info = {
-        "username": username,
-        "password": password,
-        "auth": 1,
-        "status": "Active",
-        "exp_date": "1893456000",
-        "is_trial": "0",
-        "active_cons": "0",
-        "created_at": "1700000000",
-        "max_connections": "5",
-        "allowed_output_formats": ["m3u8", "ts"],
-    }
-
-    server_info = {
-        "url": request.host.split(":")[0],
-        "port": request.host.split(":")[1] if ":" in request.host else ("443" if request.headers.get("X-Forwarded-Proto") == "https" else "80"),
-        "https_port": "443",
-        "server_protocol": request.headers.get("X-Forwarded-Proto", request.scheme),
-        "rtmp_port": "1935",
-        "timezone": "Asia/Baku",
-        "timestamp_now": int(time.time()),
-        "time_now": "2026-12-13 00:00:00",
-    }
+    channels, categories = load_data()
+    burl = base_url()
 
     if not action:
-        return jsonify({"user_info": user_info, "server_info": server_info})
+        return jsonify({
+            "user_info": {
+                "username": u,
+                "password": p,
+                "auth": 1,
+                "status": "Active",
+                "exp_date": "1893456000",
+                "is_trial": "0",
+                "active_cons": "0",
+                "created_at": "1700000000",
+                "max_connections": "10",
+                "allowed_output_formats": ["m3u8", "ts"],
+            },
+            "server_info": {
+                "url": request.host.split(":")[0],
+                "port": "443",
+                "https_port": "443",
+                "server_protocol": "https",
+                "rtmp_port": "1935",
+                "timezone": "Asia/Baku",
+                "timestamp_now": int(time.time()),
+                "time_now": "2026-12-14 00:00:00",
+            },
+        })
 
     if action == "get_live_categories":
         return jsonify(categories)
 
     if action == "get_live_streams":
-        filtered = []
+        out = []
         for ch in channels:
-            if category_id and str(ch["category_id"]) != str(category_id):
+            if cat_id and str(ch["category_id"]) != str(cat_id):
                 continue
             item = dict(ch)
-            if PROXY_REDIRECT:
-                item["direct_source"] = f"{base_url}/live/{username}/{password}/{ch['stream_id']}.ts"
-            filtered.append({
+            item["direct_source"] = f"{burl}/live/{u}/{p}/{ch['stream_id']}.ts"
+            out.append({
                 "num": item["num"],
                 "name": item["name"],
                 "stream_type": item["stream_type"],
@@ -191,53 +173,36 @@ def player_api():
                 "direct_source": item["direct_source"],
                 "tv_archive_duration": item["tv_archive_duration"],
             })
-        return jsonify(filtered)
+        return jsonify(out)
 
     return jsonify([])
 
 
 @app.route("/get.php", methods=["GET", "POST"])
-def get_m3u():
-    username = request.values.get("username", "")
-    password = request.values.get("password", "")
-    output_type = request.values.get("type", "m3u_plus")
-
-    if not is_authorized(username, password):
-        return Response("Unauthorized", status=401)
-
-    channels, _ = get_playlist_data()
-    base_url = get_base_url()
+def get_php():
+    u = request.values.get("username") or "user"
+    p = request.values.get("password") or "pass"
+    channels, _ = load_data()
+    burl = base_url()
 
     lines = ["#EXTM3U"]
     for ch in channels:
-        logo_attr = f' tvg-logo="{ch["stream_icon"]}"' if ch["stream_icon"] else ""
-        group_attr = f' group-title="{ch["category_name"]}"'
-        lines.append(f'#EXTINF:-1{logo_attr}{group_attr},{ch["name"]}')
-        if PROXY_REDIRECT:
-            ext = "m3u8" if output_type == "m3u8" else "ts"
-            lines.append(f"{base_url}/live/{username}/{password}/{ch['stream_id']}.{ext}")
-        else:
-            lines.append(ch["url"])
+        logo = f' tvg-logo="{ch["stream_icon"]}"' if ch["stream_icon"] else ""
+        lines.append(f'#EXTINF:-1{logo} group-title="{ch["category_name"]}",{ch["name"]}')
+        lines.append(f"{burl}/live/{u}/{p}/{ch['stream_id']}.ts")
 
     return Response("\n".join(lines) + "\n", mimetype="audio/x-mpegurl")
 
 
-@app.route("/live/<username>/<password>/<stream_file>")
-def play_stream(username, password, stream_file):
-    if not is_authorized(username, password):
-        return Response("Unauthorized", status=401)
-
-    stream_id_str = stream_file.split(".")[0]
-    channels, _ = get_playlist_data()
-
+@app.route("/live/<u>/<p>/<stream_file>")
+def live_stream(u, p, stream_file):
+    sid = stream_file.split(".")[0]
+    channels, _ = load_data()
     for ch in channels:
-        if str(ch["stream_id"]) == stream_id_str:
+        if str(ch["stream_id"]) == sid:
             return redirect(ch["url"], code=302)
-
-    return Response("Stream not found", status=404)
+    return Response("Not found", status=404)
 
 
 if __name__ == "__main__":
-    port = int(os.getenv("PORT", 5000))
-    app.run(host="0.0.0.0", port=port)
-  
+    app.run(host="0.0.0.0", port=int(os.getenv("PORT", 5000)))
